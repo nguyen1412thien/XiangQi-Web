@@ -2279,10 +2279,10 @@ body[data-theme="nulltale"] .hint-dot.capture {
   top: 56px;
   left: 50%;
   transform: translateX(-50%);
-  z-index: 18;
+  z-index: 36;
   width: min(92%, 440px);
   padding: 10px 14px;
-  background: rgba(30, 27, 24, 0.94);
+  background: rgba(30, 27, 24, 0.96);
   backdrop-filter: blur(8px);
   border: 1px solid var(--accent);
   border-radius: var(--radius-md);
