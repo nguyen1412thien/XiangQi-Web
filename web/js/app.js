@@ -48,11 +48,13 @@
   const btnResign = document.getElementById('btn-resign');
   const btnSound = document.getElementById('btn-sound');
 
-  const mobileLayout = window.matchMedia(
-    '(max-width: 720px), (max-width: 1024px) and (max-height: 500px) and (pointer: coarse)'
-  );
-  const mobileChatPreview = document.getElementById('mobile-chat-preview');
-  const mobileChatButton = document.querySelector('.mobile-chat-button');
+  const drawerLayout = window.matchMedia('(max-width: 1024px)');
+  const btnToggleMoves = document.getElementById('btn-toggle-moves');
+  const btnToggleChat = document.getElementById('btn-toggle-chat');
+  const btnCoach = document.getElementById('btn-coach');
+  const drawerBackdrop = document.getElementById('drawer-backdrop');
+  const btnCloseChatPanel = document.getElementById('btn-close-chat-panel');
+  const btnCloseMovesPanel = document.getElementById('btn-close-moves-panel');
   const chatMessagesEl = document.getElementById('chat-messages');
   const coachWelcome = chatMessagesEl.innerHTML;
   const chatForm = document.getElementById('chat-form');
@@ -2500,10 +2502,9 @@
     }
   }
 
-  function clearMobileChatPreview() {
-    mobileChatPreview.textContent = '';
-    const isOpen = mobileChatButton.getAttribute('aria-expanded') === 'true';
-    mobileChatButton.setAttribute('aria-label', isOpen ? 'Đóng chat' : 'Chat');
+  function clearChatUnread() {
+    btnToggleChat?.classList.remove('has-unread');
+    btnCoach?.classList.remove('has-unread');
   }
 
   function syncPvpChatUI(chatList, isInitial) {
@@ -2524,9 +2525,8 @@
     }
     if (latestOpponentMessage === null) return;
     Sound.playChatPing();
-    if (!isInitial && mobileLayout.matches && mobileChatButton.getAttribute('aria-expanded') === 'false') {
-      mobileChatPreview.textContent = latestOpponentMessage;
-      mobileChatButton.setAttribute('aria-label', 'Chat · Có tin nhắn mới');
+    if (!isInitial && btnToggleChat?.getAttribute('aria-expanded') !== 'true') {
+      btnToggleChat?.classList.add('has-unread');
     }
   }
 
@@ -2749,7 +2749,7 @@
         }
         history = [];
         pvpRenderedChatIds = new Set();
-        clearMobileChatPreview();
+        clearChatUnread();
         chatMessagesEl.innerHTML = '';
         showMatch();
         applyPvpRoomState(msg, true);
@@ -3228,7 +3228,7 @@
   }
 
   function leavePvpRoom() {
-    clearMobileChatPreview();
+    clearChatUnread();
     stopPvpTimersAndStream();
     pvpRoomId = null;
     pvpToken = null;
@@ -3254,7 +3254,7 @@
   }
 
   function setGameMode(mode, shouldOpenModal = true, remember = true, reset = true) {
-    clearMobileChatPreview();
+    clearChatUnread();
     gameMode = mode === 'pvp' ? 'pvp' : mode === 'local' ? 'local' : 'ai';
     const isPvp = gameMode === 'pvp';
     const isAi = gameMode === 'ai';
@@ -3262,8 +3262,6 @@
     const isLocal = gameMode === 'local';
     document.body.classList.toggle('mode-local', isLocal);
     chatPanelEl.classList.toggle('hidden', isLocal);
-    mobileChatButton.classList.toggle('hidden', isLocal);
-    btnForestChat?.classList.toggle('hidden', isLocal);
     if (isLocal) matchScreen.dispatchEvent(new Event('local-mode-entered'));
 
     document.getElementById('btn-toggle-chat').classList.toggle('hidden', !isPvp);
@@ -3373,54 +3371,46 @@
   }
 
   // Ngăn kéo nổi Chat & Biên bản riêng cho chế độ Rừng Cổ Tích (forest)
-  const btnForestChat = document.getElementById('btn-forest-chat');
-  const btnForestMoves = document.getElementById('btn-forest-moves');
   const chatPanelEl = document.querySelector('.chat-panel');
   const movesPanelEl = document.querySelector('.moves-panel');
 
   function closeForestDrawers() {
     if (chatPanelEl) chatPanelEl.classList.remove('forest-open');
     if (movesPanelEl) movesPanelEl.classList.remove('forest-open');
-    if (btnForestChat) btnForestChat.classList.remove('active');
-    if (btnForestMoves) btnForestMoves.classList.remove('active');
-    document.getElementById('btn-toggle-moves').setAttribute('aria-expanded', 'false');
-    document.getElementById('btn-coach').setAttribute('aria-expanded', 'false');
-    document.getElementById('btn-toggle-chat').setAttribute('aria-expanded', 'false');
+    if (visualTheme === 'forest') drawerBackdrop?.classList.add('hidden');
+    btnToggleMoves?.setAttribute('aria-expanded', 'false');
+    btnCoach?.setAttribute('aria-expanded', 'false');
+    btnToggleChat?.setAttribute('aria-expanded', 'false');
   }
 
-  if (btnForestChat && chatPanelEl) {
-    btnForestChat.addEventListener('click', (e) => {
-      if (gameMode === 'local') return;
-      e.stopPropagation();
-      const willOpen = !chatPanelEl.classList.contains('forest-open');
-      closeForestDrawers();
-      if (willOpen) {
-        chatPanelEl.classList.add('forest-open');
-        btnForestChat.classList.add('active');
-        document.getElementById('btn-coach').setAttribute('aria-expanded', String(gameMode !== 'pvp'));
-        document.getElementById('btn-toggle-chat').setAttribute('aria-expanded', String(gameMode === 'pvp'));
+  function toggleForestDrawer(panelId) {
+    if (panelId === 'chat' && gameMode === 'local') return;
+    const targetEl = panelId === 'chat' ? chatPanelEl : movesPanelEl;
+    if (!targetEl) return;
+    const willOpen = !targetEl.classList.contains('forest-open');
+    closeForestDrawers();
+    if (willOpen) {
+      targetEl.classList.add('forest-open');
+      drawerBackdrop?.classList.remove('hidden');
+      if (panelId === 'chat') {
+        clearChatUnread();
+        btnCoach?.setAttribute('aria-expanded', String(gameMode !== 'pvp'));
+        btnToggleChat?.setAttribute('aria-expanded', String(gameMode === 'pvp'));
+        chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
+      } else {
+        btnToggleMoves?.setAttribute('aria-expanded', 'true');
       }
-    });
+    }
   }
-  if (btnForestMoves && movesPanelEl) {
-    btnForestMoves.addEventListener('click', (e) => {
-      e.stopPropagation();
-      const willOpen = !movesPanelEl.classList.contains('forest-open');
-      closeForestDrawers();
-      if (willOpen) {
-        movesPanelEl.classList.add('forest-open');
-        btnForestMoves.classList.add('active');
-        document.getElementById('btn-toggle-moves').setAttribute('aria-expanded', 'true');
-      }
-    });
-  }
+
   document.addEventListener('click', (e) => {
     if (visualTheme !== 'forest') return;
     if (
       (chatPanelEl && chatPanelEl.contains(e.target)) ||
       (movesPanelEl && movesPanelEl.contains(e.target)) ||
-      (btnForestChat && btnForestChat.contains(e.target)) ||
-      (btnForestMoves && btnForestMoves.contains(e.target))
+      (btnToggleMoves && btnToggleMoves.contains(e.target)) ||
+      (btnToggleChat && btnToggleChat.contains(e.target)) ||
+      (btnCoach && btnCoach.contains(e.target))
     ) {
       return;
     }
@@ -3581,7 +3571,7 @@
     const boardWrapper = boardSpace.querySelector('.board-wrapper');
 
     function centerMobileBoard() {
-      if (!mobileLayout.matches) return;
+      if (!drawerLayout.matches) return;
       const space = boardSpace.getBoundingClientRect();
       const halfBoardHeight = boardWrapper.getBoundingClientRect().height / 2;
       const screenCenter = window.innerHeight / 2 - space.top;
@@ -3594,47 +3584,65 @@
     boardResizeObserver.observe(boardWrapper);
     window.addEventListener('resize', centerMobileBoard);
 
-
-    const mobilePanelSwitch = mainLayout.querySelector('.mobile-panel-switch');
-    const mobilePanelButtons = mobilePanelSwitch.querySelectorAll('button');
-
     function setMobilePanel(panelId) {
+      if (panelId === 'chat' && gameMode === 'local') panelId = '';
       appContainer.dataset.mobilePanel = panelId;
-      document.getElementById('btn-toggle-moves').setAttribute('aria-expanded', String(panelId === 'moves'));
-      document.getElementById('btn-coach').setAttribute('aria-expanded', String(panelId === 'chat' && gameMode !== 'pvp'));
-      document.getElementById('btn-toggle-chat').setAttribute('aria-expanded', String(panelId === 'chat' && gameMode === 'pvp'));
-      mobilePanelButtons.forEach((button) => {
-        button.setAttribute('aria-expanded', String(button.dataset.mobilePanelButton === panelId));
-      });
-      if (panelId === 'chat' || !mobileChatPreview.textContent) clearMobileChatPreview();
+      drawerBackdrop?.classList.toggle('hidden', !panelId);
+      btnToggleMoves?.setAttribute('aria-expanded', String(panelId === 'moves'));
+      btnCoach?.setAttribute('aria-expanded', String(panelId === 'chat' && gameMode !== 'pvp'));
+      btnToggleChat?.setAttribute('aria-expanded', String(panelId === 'chat' && gameMode === 'pvp'));
       if (panelId === 'chat') {
+        clearChatUnread();
         chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
+      }
+      if (panelId) {
+        const panel = panelId === 'chat' ? chatPanel : movesPanel;
+        panel?.querySelector('h2, button')?.focus({ preventScroll: true });
       }
     }
 
-    mobilePanelButtons.forEach((button) => {
-      button.addEventListener('click', () => {
-        const panelId = button.dataset.mobilePanelButton;
-        if (panelId === 'chat' && gameMode === 'local') return;
-        const isOpen = appContainer.dataset.mobilePanel === panelId;
-        setMobilePanel(isOpen ? '' : panelId);
-        if (!isOpen) {
-          const panel = document.getElementById(button.getAttribute('aria-controls'));
-          panel.querySelector('h2, button').focus({ preventScroll: true });
-        }
-      });
+    drawerBackdrop?.addEventListener('click', () => {
+      if (visualTheme === 'forest') closeForestDrawers();
+      else setMobilePanel('');
+    });
+
+    btnCloseChatPanel?.addEventListener('click', () => {
+      if (visualTheme === 'forest') {
+        closeForestDrawers();
+      } else if (drawerLayout.matches) {
+        setMobilePanel('');
+      } else {
+        showChatPanel = false;
+        applyLayout();
+      }
+    });
+
+    btnCloseMovesPanel?.addEventListener('click', () => {
+      if (visualTheme === 'forest') {
+        closeForestDrawers();
+      } else if (drawerLayout.matches) {
+        setMobilePanel('');
+      } else {
+        showMovesPanel = false;
+        applyLayout();
+      }
     });
 
     document.getElementById('game-controls').addEventListener('click', (e) => {
-      if (!mobileLayout.matches || !e.target.closest('#btn-new-game, #btn-saves, #btn-pvp-lobby')) return;
+      if (!drawerLayout.matches || !e.target.closest('#btn-new-game, #btn-saves, #btn-pvp-lobby')) return;
       setMobilePanel('');
     });
 
     appContainer.addEventListener('keydown', (e) => {
-      if (matchMenu.open || e.key !== 'Escape' || !mobileLayout.matches || !appContainer.dataset.mobilePanel) return;
-      const button = mobilePanelSwitch.querySelector('[aria-expanded="true"]');
+      if (matchMenu.open || e.key !== 'Escape') return;
+      if (visualTheme === 'forest' && (chatPanel.classList.contains('forest-open') || movesPanel.classList.contains('forest-open'))) {
+        closeForestDrawers();
+        return;
+      }
+      if (!drawerLayout.matches || !appContainer.dataset.mobilePanel) return;
+      const prevPanel = appContainer.dataset.mobilePanel;
       setMobilePanel('');
-      (button?.dataset.mobilePanelButton === 'moves' ? btnToggleMoves : gameMode === 'pvp' ? document.getElementById('btn-match-menu') : btnCoach).focus({ preventScroll: true });
+      (prevPanel === 'moves' ? btnToggleMoves : gameMode === 'pvp' ? btnToggleChat : btnCoach)?.focus({ preventScroll: true });
     });
 
     const splittersV = Array.from(document.querySelectorAll('.splitter'));
@@ -3672,15 +3680,12 @@
 
     let showChatPanel = false;
     let showMovesPanel = false;
-    const btnToggleChat = document.getElementById('btn-toggle-chat');
-    const btnToggleMoves = document.getElementById('btn-toggle-moves');
-    const btnCoach = document.getElementById('btn-coach');
 
     function syncPanelToggleButtons() {
       if (btnToggleChat) {
         btnToggleChat.classList.toggle('active', showChatPanel);
         btnToggleChat.setAttribute('aria-expanded', String(showChatPanel && gameMode === 'pvp'));
-        btnCoach.setAttribute('aria-expanded', String(showChatPanel && gameMode !== 'pvp'));
+        btnCoach?.setAttribute('aria-expanded', String(showChatPanel && gameMode !== 'pvp'));
       }
       if (btnToggleMoves) {
         btnToggleMoves.classList.toggle('active', showMovesPanel);
@@ -3691,20 +3696,25 @@
     function applyLayout() {
       mainLayout.replaceChildren();
       stackCol.replaceChildren();
+      if (drawerBackdrop) mainLayout.appendChild(drawerBackdrop);
 
       const panels = [boardPanel, chatPanel, movesPanel];
       panels.forEach((panel) => {
-        panel.querySelector('.panel-title-drag').draggable = !mobileLayout.matches;
+        panel.querySelector('.panel-title-drag').draggable = !drawerLayout.matches;
       });
-      if (mobileLayout.matches || visualTheme === 'forest') {
+      if (drawerLayout.matches || visualTheme === 'forest') {
         chatPanel.classList.remove('panel-hidden');
         movesPanel.classList.remove('panel-hidden');
         boardPanel.style.flex = '';
         chatPanel.style.flex = '';
         movesPanel.style.flex = '';
-        mainLayout.append(boardPanel, mobilePanelSwitch, chatPanel, movesPanel);
+        mainLayout.append(boardPanel, chatPanel, movesPanel);
+        if (visualTheme !== 'forest') {
+          setMobilePanel(appContainer.dataset.mobilePanel || '');
+        }
         return;
       }
+      drawerBackdrop?.classList.add('hidden');
 
       chatPanel.classList.toggle('panel-hidden', !showChatPanel);
       movesPanel.classList.toggle('panel-hidden', !showMovesPanel);
@@ -3775,11 +3785,14 @@
       if (id === 'chat' && gameMode === 'local') return;
       if (visualTheme === 'forest') {
         event.stopPropagation();
-        (id === 'chat' ? btnForestChat : btnForestMoves).click();
-      } else if (mobileLayout.matches) {
-        mobilePanelSwitch.querySelector(`[data-mobile-panel-button="${id}"]`).click();
+        toggleForestDrawer(id);
+      } else if (drawerLayout.matches) {
+        setMobilePanel(appContainer.dataset.mobilePanel === id ? '' : id);
       } else {
-        if (id === 'chat') showChatPanel = !showChatPanel;
+        if (id === 'chat') {
+          showChatPanel = !showChatPanel;
+          if (showChatPanel) clearChatUnread();
+        }
         if (id === 'moves') showMovesPanel = !showMovesPanel;
         applyLayout();
       }
@@ -4024,9 +4037,9 @@
       showMovesPanel = false;
       applyLayout();
     });
-    mobileLayout.addEventListener('change', () => {
+    drawerLayout.addEventListener('change', () => {
       setMobilePanel('');
-      clearMobileChatPreview();
+      clearChatUnread();
       applyLayout();
       centerMobileBoard();
     });
