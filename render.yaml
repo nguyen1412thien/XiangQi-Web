@@ -1,9 +1,5 @@
 services:
   - type: web
     name: xiangqi-web
-    runtime: python
-    plan: free
-    region: singapore
-    buildCommand: python --version
-    startCommand: python server/server.py
-    healthCheckPath: /
+    runtime: static
+    staticPublishPath: ./web
