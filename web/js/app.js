@@ -73,6 +73,9 @@
   const pvpClockRed = document.getElementById('pvp-clock-red');
   const pvpClockMove = document.getElementById('pvp-clock-move');
   const pvpClockBlack = document.getElementById('pvp-clock-black');
+  const pvpCountdownOverlay = document.getElementById('pvp-countdown-overlay');
+  const pvpCountdownBadge = document.getElementById('pvp-countdown-badge');
+  const pvpCountdownNumber = document.getElementById('pvp-countdown-number');
 
   const pvpModal = document.getElementById('pvp-modal');
   const btnClosePvp = document.getElementById('btn-close-pvp');
@@ -169,6 +172,10 @@
   let pvpInitialSnapshotPending = false;
   let pvpClockTimer = null;
   let pvpWaitingPollTimer = null;
+  let pvpCountdownTimer = null;
+  let pvpCountdownDeadlineMs = 0;
+  let pvpLastCountdownSec = null;
+  let pvpCountdownSyncRequested = false;
   const PVP_CONNECT_TIMEOUT_MS = 40000;
   let pvpEndReason = null;
   let pvpRenderedChatIds = new Set();
@@ -1109,6 +1116,11 @@
         turnDot.className = 'turn-dot red';
         return;
       }
+      if (pvpRoom.status === 'countdown') {
+        statusText.textContent = `Phòng ${pvpRoom.roomId} — Bắt đầu sau ${pvpLastCountdownSec ?? 5}s...`;
+        turnDot.className = 'turn-dot red';
+        return;
+      }
       if (gameOver) {
         if (pvpEndReason === 'draw' || pvpEndReason === 'draw_repetition') {
           statusText.textContent = pvpEndReason === 'draw_repetition'
@@ -1813,6 +1825,9 @@
     localStorage.setItem('xiangqi_piece_style', pieceStyle);
     drawBoardSVG();
     renderPieces();
+    if (pvpRoom?.status === 'countdown' && pvpLastCountdownSec != null && pvpCountdownBadge) {
+      pvpCountdownBadge.className = 'pvp-countdown-badge ' + getCountdownFontClass(pieceStyle);
+    }
     syncMetaThemeColor();
     window.dispatchEvent(new Event('xiangqi:theme-changed'));
   });
@@ -2438,6 +2453,72 @@
       clearInterval(pvpClockTimer);
       pvpClockTimer = null;
     }
+    stopPvpCountdown();
+  }
+
+  function getCountdownFontClass(style) {
+    switch (style) {
+      case 'calligraphy': return 'font-calligraphy';
+      case 'han-song': return 'font-song';
+      case 'han-xing': return 'font-xing';
+      case 'han-long': return 'font-long';
+      case 'han-seal': return 'font-seal';
+      case 'han-mao': return 'font-mao';
+      case 'han-xiaowei': return 'font-xiaowei';
+      case 'han-huangyou': return 'font-huangyou';
+      case 'vi': return 'font-vi';
+      case 'both': return 'font-both';
+      default: return '';
+    }
+  }
+
+  function stopPvpCountdown() {
+    if (pvpCountdownTimer) {
+      clearInterval(pvpCountdownTimer);
+      pvpCountdownTimer = null;
+    }
+    pvpCountdownDeadlineMs = 0;
+    pvpLastCountdownSec = null;
+    pvpCountdownSyncRequested = false;
+    if (pvpCountdownOverlay) pvpCountdownOverlay.classList.add('hidden');
+  }
+
+  function renderPvpCountdown(sec) {
+    if (!pvpCountdownOverlay || !pvpCountdownBadge || !pvpCountdownNumber) return;
+    pvpCountdownBadge.className = 'pvp-countdown-badge ' + getCountdownFontClass(pieceStyle);
+    if (sec !== pvpLastCountdownSec) {
+      pvpLastCountdownSec = sec;
+      pvpCountdownNumber.textContent = String(sec);
+      pvpCountdownBadge.classList.remove('tick-pop');
+      void pvpCountdownBadge.offsetWidth;
+      pvpCountdownBadge.classList.add('tick-pop');
+    }
+    pvpCountdownOverlay.classList.remove('hidden');
+  }
+
+  function startPvpCountdown(remainingMs) {
+    pvpCountdownDeadlineMs = Date.now() + Math.max(0, remainingMs);
+    pvpCountdownSyncRequested = false;
+    const initialSec = Math.min(5, Math.max(1, Math.ceil(remainingMs / 1000)));
+    renderPvpCountdown(initialSec);
+    if (pvpCountdownTimer) clearInterval(pvpCountdownTimer);
+    pvpCountdownTimer = setInterval(() => {
+      if (gameMode !== 'pvp' || !pvpRoom || pvpRoom.status !== 'countdown') {
+        stopPvpCountdown();
+        return;
+      }
+      const leftMs = Math.max(0, pvpCountdownDeadlineMs - Date.now());
+      if (leftMs > 0) {
+        const sec = Math.min(5, Math.max(1, Math.ceil(leftMs / 1000)));
+        if (sec !== pvpLastCountdownSec) {
+          renderPvpCountdown(sec);
+          renderStatus();
+        }
+      } else if (!pvpCountdownSyncRequested) {
+        pvpCountdownSyncRequested = true;
+        syncPvpRoom(pvpRoomId, pvpToken);
+      }
+    }, 100);
   }
 
   function renderPvpClocks() {
@@ -2496,6 +2577,8 @@
       pvpLobbyStatus.textContent =
         room.status === 'waiting'
           ? 'Đang chờ đối phương vào phòng...'
+          : room.status === 'countdown'
+          ? `Bắt đầu sau ${pvpLastCountdownSec ?? 5}s...`
           : room.status === 'playing'
           ? 'Đã đủ 2 người — Ván đấu đang diễn ra!'
           : 'Ván đấu đã kết thúc.';
@@ -2537,7 +2620,7 @@
     const isWaitingTransition =
       sameRoom &&
       pvpRoom.status === 'waiting' &&
-      (room.status === 'playing' || (room.playersJoined ?? 0) > (pvpRoom.playersJoined ?? 0));
+      (room.status === 'countdown' || room.status === 'playing' || (room.playersJoined ?? 0) > (pvpRoom.playersJoined ?? 0));
     if (!isInitial && sameRoom && !isWaitingTransition && (room.gameId < pvpRoom.gameId || room.version < pvpRoom.version)) return;
 
     const newGame = sameRoom && room.gameId !== pvpRoom.gameId;
@@ -2633,12 +2716,24 @@
       };
     }
 
-    if (prevStatus === 'waiting' && room.status === 'playing') {
+    if (prevStatus === 'waiting' && (room.status === 'countdown' || room.status === 'playing')) {
       closePvpModal();
     }
     if (room.status === 'waiting') {
+      stopPvpCountdown();
       startPvpWaitingFallback();
+    } else if (room.status === 'countdown') {
+      stopPvpWaitingFallback();
+      if (pvpClockTimer) {
+        clearInterval(pvpClockTimer);
+        pvpClockTimer = null;
+      }
+      const remainingMs = typeof room.countdownRemainingMs === 'number'
+        ? room.countdownRemainingMs
+        : Math.max(0, (room.countdownEndsAtMs ?? 0) - (room.serverNowMs ?? Date.now()));
+      startPvpCountdown(remainingMs);
     } else {
+      stopPvpCountdown();
       stopPvpWaitingFallback();
       if (room.status === 'playing' && !pvpClockTimer) {
         startPvpClockTicker();
@@ -2837,7 +2932,10 @@
         nextRoom.turn = msg.newGame.turn;
         nextRoom.board = msg.newGame.board;
         nextRoom.moves = [];
-        nextRoom.status = 'playing';
+        nextRoom.status = msg.newGame.status || 'playing';
+        nextRoom.countdownEndsAtMs = msg.newGame.countdownEndsAtMs ?? null;
+        nextRoom.countdownRemainingMs = msg.newGame.countdownRemainingMs ?? 0;
+        nextRoom.serverNowMs = msg.serverNowMs ?? nextRoom.serverNowMs;
         nextRoom.winner = null;
         nextRoom.endReason = null;
         nextRoom.repetitionReason = null;
@@ -3256,6 +3354,7 @@
   function setGameMode(mode, shouldOpenModal = true, remember = true, reset = true) {
     clearChatUnread();
     gameMode = mode === 'pvp' ? 'pvp' : mode === 'local' ? 'local' : 'ai';
+    if (gameMode !== 'pvp') stopPvpCountdown();
     const isPvp = gameMode === 'pvp';
     const isAi = gameMode === 'ai';
     document.body.classList.toggle('mode-pvp', isPvp);
