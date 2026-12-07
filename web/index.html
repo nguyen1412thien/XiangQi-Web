@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Liu+Jian+Mao+Cao&family=Long+Cang&family=Ma+Shan+Zheng&family=Noto+Serif+TC:wght@700;900&family=ZCOOL+QingKe+HuangYou&family=ZCOOL+XiaoWei&family=Zhi+Mang+Xing&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
   <noscript><link href="https://fonts.googleapis.com/css2?family=Liu+Jian+Mao+Cao&family=Long+Cang&family=Ma+Shan+Zheng&family=Noto+Serif+TC:wght@700;900&family=ZCOOL+QingKe+HuangYou&family=ZCOOL+XiaoWei&family=Zhi+Mang+Xing&display=swap" rel="stylesheet" /></noscript>
-  <link rel="stylesheet" href="css/style.css?v=20261204-ios-flows" />
+  <link rel="stylesheet" href="css/style.css?v=20261206-pvp-names" />
 </head>
 <body>
   <main id="home-screen" class="home-screen">
@@ -351,6 +351,13 @@
       </div>
 
       <div id="pvp-setup-view">
+        <div class="pvp-section pvp-name-section">
+          <label class="pvp-field">
+            <span>Tên của bạn</span>
+            <input id="pvp-player-name" type="text" maxlength="24" placeholder="Nhập tên hiển thị (tùy chọn)..." autocomplete="nickname" />
+          </label>
+        </div>
+
         <div class="pvp-section">
           <h4>Tạo phòng mới</h4>
           <div class="pvp-form-grid">
@@ -371,6 +378,8 @@
                   <option value="300">5 phút</option>
                   <option value="600" selected>10 phút</option>
                   <option value="900">15 phút</option>
+                  <option value="1200">20 phút</option>
+                  <option value="1800">30 phút</option>
                   <option value="0">Không giới hạn</option>
                   <option value="random">Ngẫu nhiên</option>
                 </select>
@@ -380,8 +389,10 @@
               <span>Giới hạn mỗi nước</span>
               <span class="pvp-select">
                 <select id="pvp-move-timeout">
+                  <option value="15">15 giây</option>
                   <option value="30">30 giây</option>
                   <option value="60" selected>60 giây</option>
+                  <option value="90">90 giây</option>
                   <option value="0">Không giới hạn</option>
                   <option value="random">Ngẫu nhiên</option>
                 </select>
@@ -442,6 +453,6 @@
   <script src="js/coach.js?v=20261205-coach"></script>
   <script src="js/qr.js?v=20261202"></script>
   <script src="js/forest-scene.js?v=6"></script>
-  <script src="js/app.js?v=20261205-coach"></script>
+  <script src="js/app.js?v=20261206-pvp-names"></script>
 </body>
 </html>

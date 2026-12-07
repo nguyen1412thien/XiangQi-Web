@@ -2240,6 +2240,9 @@ body[data-theme="nulltale"] .hint-dot.capture {
   background: rgba(255, 255, 255, 0.05);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .pvp-clock-side.active {
@@ -2332,6 +2335,17 @@ body[data-theme="nulltale"] .hint-dot.capture {
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 10px;
   padding: 14px;
+}
+
+.pvp-name-section {
+  margin-bottom: 12px;
+}
+
+.pvp-field input[type="text"] {
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  box-sizing: border-box;
 }
 
 .pvp-modal-card input[type="text"] {

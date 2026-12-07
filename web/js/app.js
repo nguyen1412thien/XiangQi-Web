@@ -79,6 +79,7 @@
   const pvpHostSideSelect = document.getElementById('pvp-host-side');
   const pvpGameTimeSelect = document.getElementById('pvp-game-time');
   const pvpMoveTimeoutSelect = document.getElementById('pvp-move-timeout');
+  const pvpPlayerNameInput = document.getElementById('pvp-player-name');
   const btnCreateRoom = document.getElementById('btn-create-room');
   const pvpJoinCodeInput = document.getElementById('pvp-join-code');
   const btnJoinRoom = document.getElementById('btn-join-room');
@@ -102,8 +103,50 @@
     if (gameMode === 'local') return true;
     return turn === playerSide;
   }
-  const PVP_SERVER_URL = 'https://xiangqi-server-uwks.onrender.com';
+  const pvpServerParam = new URLSearchParams(window.location.search).get('pvpServer');
+  const PVP_SERVER_URL = (
+    pvpServerParam ||
+    localStorage.getItem('xiangqi_pvp_server') ||
+    'https://xiangqi-server-uwks.onrender.com'
+  ).replace(/\/+$/, '');
   const pvpUrl = (path) => `${PVP_SERVER_URL}${path}`;
+  const pvpWsUrl = () => `${PVP_SERVER_URL.replace(/^http/i, 'ws')}/ws`;
+
+  function escapeHtml(value) {
+    return String(value ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function sanitizePlayerName(name) {
+    return String(name || '').trim().slice(0, 24);
+  }
+
+  const savedPlayerName = sanitizePlayerName(localStorage.getItem('xiangqi_pvp_player_name'));
+  if (pvpPlayerNameInput) {
+    pvpPlayerNameInput.value = savedPlayerName;
+    pvpPlayerNameInput.addEventListener('input', () => {
+      localStorage.setItem('xiangqi_pvp_player_name', sanitizePlayerName(pvpPlayerNameInput.value));
+    });
+  }
+
+  function getPvpPlayerName() {
+    const raw = pvpPlayerNameInput ? pvpPlayerNameInput.value : localStorage.getItem('xiangqi_pvp_player_name');
+    return sanitizePlayerName(raw);
+  }
+
+  function getPvpSideName(side, room = pvpRoom) {
+    const fallback = side === 'r' ? 'Đỏ' : 'Đen';
+    if (!room) return fallback;
+    const explicit = side === 'r' ? room.redName : room.blackName;
+    if (explicit) return explicit;
+    if (room.hostSide === side && room.hostName) return room.hostName;
+    if (room.guestSide === side && room.guestName) return room.guestName;
+    return fallback;
+  }
 
   let pvpRoomId = null;
   let pvpToken = null;
@@ -116,8 +159,15 @@
   const pvpRematchErrorEl = document.getElementById('pvp-rematch-error');
   const pvpRematchButtons = pvpRematch.querySelectorAll('[data-rematch]');
   let pendingPvpMove = null;
-  let pvpEventSource = null;
+  let pvpSocket = null;
+  let pvpReconnectTimer = null;
+  let pvpReconnectAttempts = 0;
+  let pvpPingTimer = null;
+  let pvpPendingRequests = new Map();
+  let pvpInitialSnapshotPending = false;
   let pvpClockTimer = null;
+  let pvpWaitingPollTimer = null;
+  const PVP_CONNECT_TIMEOUT_MS = 40000;
   let pvpEndReason = null;
   let pvpRenderedChatIds = new Set();
 
@@ -1065,7 +1115,9 @@
           return;
         }
         const winnerSide = pvpRoom.winner || (turn === 'r' ? 'b' : 'r');
-        const winner = winnerSide === 'r' ? 'Đỏ' : 'Đen';
+        const winnerColor = winnerSide === 'r' ? 'Đỏ' : 'Đen';
+        const winnerName = getPvpSideName(winnerSide);
+        const winner = winnerName !== winnerColor ? `${winnerName} (${winnerColor})` : winnerColor;
         const who = winnerSide === playerSide ? 'Bạn thắng!' : 'Đối phương thắng!';
         const reasonMap = {
           resign: 'đầu hàng',
@@ -1080,7 +1132,9 @@
         turnDot.className = `turn-dot ${winnerSide === 'r' ? 'red' : 'black'}`;
         return;
       }
-      const sideLabel = turn === 'r' ? 'Đỏ' : 'Đen';
+      const sideColor = turn === 'r' ? 'Đỏ' : 'Đen';
+      const turnName = getPvpSideName(turn);
+      const sideLabel = turnName !== sideColor ? `${sideColor} · ${turnName}` : sideColor;
       const actorLabel = turn === playerSide ? 'Lượt của bạn' : 'Đợi đối phương...';
       const checkLabel = isInCheck(board, turn) ? ' — ĐANG BỊ CHIẾU!' : '';
       statusText.textContent = `Phòng ${pvpRoom.roomId} • ${sideLabel} (${actorLabel})${checkLabel}`;
@@ -1297,7 +1351,9 @@
       (gameMode === 'pvp' && (pvpEndReason === 'draw' || pvpEndReason === 'draw_repetition')) ||
       gameResult?.reason === 'repetition-draw';
     const playerWon = !isDraw && winnerSide === playerSide;
-    const winnerLabel = winnerSide === 'r' ? 'Đỏ' : 'Đen';
+    const winnerColor = winnerSide === 'r' ? 'Đỏ' : 'Đen';
+    const winnerName = gameMode === 'pvp' ? getPvpSideName(winnerSide) : winnerColor;
+    const winnerLabel = winnerName !== winnerColor ? `${winnerName} (${winnerColor})` : winnerColor;
     const titleText =
       isDraw ? 'HÒA CỜ!' :
       gameMode === 'local'
@@ -2331,11 +2387,50 @@
     if (pvpModal) pvpModal.classList.add('hidden');
   }
 
+  function stopPvpWaitingFallback() {
+    if (pvpWaitingPollTimer) {
+      clearInterval(pvpWaitingPollTimer);
+      pvpWaitingPollTimer = null;
+    }
+  }
+
+  function startPvpWaitingFallback() {
+    if (pvpWaitingPollTimer) return;
+    pvpWaitingPollTimer = setInterval(() => {
+      if (gameMode !== 'pvp' || !pvpRoomId || !pvpRoom || pvpRoom.status !== 'waiting') {
+        stopPvpWaitingFallback();
+        return;
+      }
+      fetchPvpRoomSnapshot(pvpRoomId, pvpToken);
+    }, 5000);
+  }
+
   function stopPvpTimersAndStream() {
     pendingPvpMove = null;
-    if (pvpEventSource) {
-      pvpEventSource.close();
-      pvpEventSource = null;
+    stopPvpWaitingFallback();
+    if (pvpReconnectTimer) {
+      clearTimeout(pvpReconnectTimer);
+      pvpReconnectTimer = null;
+    }
+    if (pvpPingTimer) {
+      clearInterval(pvpPingTimer);
+      pvpPingTimer = null;
+    }
+    for (const pending of pvpPendingRequests.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error('Kết nối đã đóng.'));
+    }
+    pvpPendingRequests.clear();
+    if (pvpSocket) {
+      const sock = pvpSocket;
+      pvpSocket = null;
+      sock.onopen = null;
+      sock.onmessage = null;
+      sock.onerror = null;
+      sock.onclose = null;
+      try {
+        sock.close();
+      } catch {}
     }
     if (pvpClockTimer) {
       clearInterval(pvpClockTimer);
@@ -2348,6 +2443,8 @@
     if (!pvpRoom) {
       pvpClockRed.innerHTML = 'Đỏ: <strong>--:--</strong>';
       pvpClockBlack.innerHTML = 'Đen: <strong>--:--</strong>';
+      pvpClockRed.title = '';
+      pvpClockBlack.title = '';
       pvpClockMove.textContent = 'Nước: --';
       return;
     }
@@ -2357,8 +2454,15 @@
     const blackStr = gTime > 0 ? formatClock(pvpRoom.blackTimeLeft) : '∞';
     const moveStr = mTime > 0 ? `${Math.ceil(pvpRoom.moveTimeLeft)}s` : '∞';
 
-    pvpClockRed.innerHTML = `Đỏ${playerSide === 'r' ? ' (Bạn)' : ''}: <strong>${redStr}</strong>`;
-    pvpClockBlack.innerHTML = `Đen${playerSide === 'b' ? ' (Bạn)' : ''}: <strong>${blackStr}</strong>`;
+    const redName = getPvpSideName('r', pvpRoom);
+    const blackName = getPvpSideName('b', pvpRoom);
+    const redLabel = redName !== 'Đỏ' ? `Đỏ · ${escapeHtml(redName)}` : 'Đỏ';
+    const blackLabel = blackName !== 'Đen' ? `Đen · ${escapeHtml(blackName)}` : 'Đen';
+
+    pvpClockRed.innerHTML = `${redLabel}${playerSide === 'r' ? ' (Bạn)' : ''}: <strong>${redStr}</strong>`;
+    pvpClockBlack.innerHTML = `${blackLabel}${playerSide === 'b' ? ' (Bạn)' : ''}: <strong>${blackStr}</strong>`;
+    pvpClockRed.title = `${redName}${playerSide === 'r' ? ' (Bạn)' : ''}: ${redStr}`;
+    pvpClockBlack.title = `${blackName}${playerSide === 'b' ? ' (Bạn)' : ''}: ${blackStr}`;
     pvpClockMove.textContent = `Nước: ${moveStr}`;
 
     pvpClockRed.classList.toggle('active', pvpRoom.status === 'playing' && pvpRoom.turn === 'r');
@@ -2369,7 +2473,9 @@
 
   function updatePvpShareUI(room) {
     if (!room) return;
-    const shareUrl = `${window.location.origin}/?room=${encodeURIComponent(room.roomId)}`;
+    const shareParams = new URLSearchParams({ room: room.roomId });
+    if (pvpServerParam) shareParams.set('pvpServer', pvpServerParam);
+    const shareUrl = `${window.location.origin}/?${shareParams.toString()}`;
     if (pvpShareLinkInput) pvpShareLinkInput.value = shareUrl;
     if (pvpRoomCodeEl) pvpRoomCodeEl.textContent = room.roomId;
     if (pvpQrBox && window.XiangqiQR && pvpQrBox.dataset.shareUrl !== shareUrl) {
@@ -2379,8 +2485,10 @@
     const timeLabel = room.gameTimeSec > 0 ? `${Math.round(room.gameTimeSec / 60)} phút` : 'Không giới hạn';
     const moveLabel = room.moveTimeoutSec > 0 ? `${room.moveTimeoutSec}s/nước` : 'Không giới hạn';
     const mySideLabel = playerSide === 'r' ? 'Đỏ (đi trước)' : 'Đen (đi sau)';
+    const hostLabel = room.hostName ? escapeHtml(room.hostName) : 'Chủ phòng';
+    const guestLabel = room.guestName ? escapeHtml(room.guestName) : (room.playersJoined === 2 ? 'Khách' : 'Đang chờ...');
     if (pvpRoomSummary) {
-      pvpRoomSummary.innerHTML = `Phòng <strong>${room.roomId}</strong> • Phe của bạn: <strong>${mySideLabel}</strong><br>Thời gian: <strong>${timeLabel}</strong> • Timeout nước: <strong>${moveLabel}</strong>`;
+      pvpRoomSummary.innerHTML = `Phòng <strong>${escapeHtml(room.roomId)}</strong> • Phe của bạn: <strong>${mySideLabel}</strong><br>Người chơi: <strong>${hostLabel}</strong> vs <strong>${guestLabel}</strong><br>Thời gian: <strong>${timeLabel}</strong> • Timeout nước: <strong>${moveLabel}</strong>`;
     }
     if (pvpLobbyStatus) {
       pvpLobbyStatus.textContent =
@@ -2408,7 +2516,8 @@
         appendChatMsg('bot', `📢 ${msg.text}`);
       } else {
         const isMe = msg.fromSeat ? msg.fromSeat === pvpSeat : msg.side === playerSide;
-        const prefix = isMe ? '' : `[${msg.side === 'r' ? 'Đỏ' : 'Đen'}] `;
+        const senderLabel = msg.senderName || (msg.side === 'r' ? 'Đỏ' : 'Đen');
+        const prefix = isMe ? '' : `[${senderLabel}] `;
         appendChatMsg(isMe ? 'user' : 'bot', `${prefix}${msg.text}`);
         if (!isMe) latestOpponentMessage = `${prefix}${msg.text}`;
       }
@@ -2425,7 +2534,11 @@
     if (!room) return;
     const sameRoom = pvpRoom?.roomId === room.roomId;
     if (!isInitial && (gameMode !== 'pvp' || room.roomId !== pvpRoomId)) return;
-    if (!isInitial && sameRoom && (room.gameId < pvpRoom.gameId || room.version < pvpRoom.version)) return;
+    const isWaitingTransition =
+      sameRoom &&
+      pvpRoom.status === 'waiting' &&
+      (room.status === 'playing' || (room.playersJoined ?? 0) > (pvpRoom.playersJoined ?? 0));
+    if (!isInitial && sameRoom && !isWaitingTransition && (room.gameId < pvpRoom.gameId || room.version < pvpRoom.version)) return;
 
     const newGame = sameRoom && room.gameId !== pvpRoom.gameId;
     if (isInitial || newGame) {
@@ -2446,7 +2559,7 @@
     }
 
     // Clock snapshots must never replace the DOM nodes running a move animation.
-    if (!isInitial && !reconcile && sameRoom && !newGame && room.version === pvpRoom.version) {
+    if (!isInitial && !reconcile && sameRoom && !newGame && !isWaitingTransition && room.version === pvpRoom.version) {
       for (const key of ['redTimeLeft', 'blackTimeLeft', 'moveTimeLeft']) {
         pvpRoom[key] = Math.min(pvpRoom[key], room[key]);
       }
@@ -2523,6 +2636,14 @@
     if (prevStatus === 'waiting' && room.status === 'playing') {
       closePvpModal();
     }
+    if (room.status === 'waiting') {
+      startPvpWaitingFallback();
+    } else {
+      stopPvpWaitingFallback();
+      if (room.status === 'playing' && !pvpClockTimer) {
+        startPvpClockTicker();
+      }
+    }
 
     updatePvpShareUI(room);
     renderPvpClocks();
@@ -2559,33 +2680,344 @@
     }, 1000);
   }
 
-  async function syncPvpRoom(roomId, token, signal) {
+  function makeWsRequestId() {
+    if (typeof crypto !== 'undefined' && crypto.randomUUID) return crypto.randomUUID();
+    return `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  }
+
+  function sendWsRaw(payload) {
+    if (!pvpSocket || pvpSocket.readyState !== WebSocket.OPEN) return false;
+    pvpSocket.send(JSON.stringify(payload));
+    return true;
+  }
+
+  function sendWsRequest(payload, timeoutMs = 12000) {
+    return new Promise((resolve, reject) => {
+      if (!pvpSocket || pvpSocket.readyState !== WebSocket.OPEN) {
+        reject(new Error('Chưa kết nối WebSocket tới server.'));
+        return;
+      }
+      const requestId = payload.requestId || makeWsRequestId();
+      const timer = setTimeout(() => {
+        pvpPendingRequests.delete(requestId);
+        reject(new Error('Hết thời gian chờ phản hồi từ server.'));
+      }, timeoutMs);
+      pvpPendingRequests.set(requestId, { resolve, reject, timer });
+      pvpSocket.send(JSON.stringify({ ...payload, requestId }));
+    });
+  }
+
+  function handleWsMessage(rawData) {
+    let msg;
+    try {
+      msg = JSON.parse(rawData);
+    } catch {
+      return;
+    }
+    if (!msg || typeof msg !== 'object') return;
+
+    if (msg.type === 'ack') {
+      const pending = msg.requestId ? pvpPendingRequests.get(msg.requestId) : null;
+      if (pending) {
+        clearTimeout(pending.timer);
+        pvpPendingRequests.delete(msg.requestId);
+        pending.resolve(msg);
+      }
+      return;
+    }
+
+    if (msg.type === 'error') {
+      const pending = msg.requestId ? pvpPendingRequests.get(msg.requestId) : null;
+      if (pending) {
+        clearTimeout(pending.timer);
+        pvpPendingRequests.delete(msg.requestId);
+        pending.reject(new Error(msg.message || msg.code || 'Yêu cầu thất bại.'));
+      }
+      return;
+    }
+
+    if (msg.type === 'pong') return;
+
+    if (msg.type === 'room.snapshot') {
+      if (pvpInitialSnapshotPending) {
+        pvpInitialSnapshotPending = false;
+        pvpRoomId = msg.roomId;
+        pvpToken = msg.playerToken || pvpToken;
+        pvpSeat = msg.role || pvpSeat;
+        if (pvpRoomId && pvpToken) {
+          localStorage.setItem(`xiangqi_pvp_token_${pvpRoomId}`, pvpToken);
+        }
+        history = [];
+        pvpRenderedChatIds = new Set();
+        clearMobileChatPreview();
+        chatMessagesEl.innerHTML = '';
+        showMatch();
+        applyPvpRoomState(msg, true);
+        rememberGameMode();
+      } else {
+        if (msg.role) pvpSeat = msg.role;
+        if (msg.playerToken) pvpToken = msg.playerToken;
+        applyPvpRoomState(msg, false, true);
+      }
+      return;
+    }
+
+    if (!pvpRoom || msg.roomId !== pvpRoomId) return;
+    if (typeof msg.version === 'number' && msg.version < pvpRoom.version) return;
+
+    if (msg.type === 'game.moved') {
+      if (msg.gameId !== pvpRoom.gameId) return;
+      const nextMoves = [
+        ...(pvpRoom.moves || []),
+        {
+          side: msg.side,
+          move: msg.move,
+          notation: msg.notation,
+          captured: msg.captured,
+          inCheck: msg.inCheck,
+        },
+      ];
+      applyPvpRoomState({
+        ...pvpRoom,
+        moves: nextMoves,
+        board: applyMove(pvpRoom.board, msg.move),
+        turn: msg.turn,
+        redTimeLeft: (msg.redTimeLeftMs ?? 0) / 1000,
+        blackTimeLeft: (msg.blackTimeLeftMs ?? 0) / 1000,
+        moveTimeLeft: (msg.moveTimeLeftMs ?? 0) / 1000,
+        drawOffer: msg.drawOffer ?? null,
+        version: msg.version,
+      });
+      return;
+    }
+
+    if (msg.type === 'game.ended') {
+      if (msg.gameId !== pvpRoom.gameId) return;
+      applyPvpRoomState({
+        ...pvpRoom,
+        status: 'finished',
+        winner: msg.winner ?? null,
+        endReason: msg.endReason ?? null,
+        repetitionReason: msg.repetitionReason ?? null,
+        redTimeLeft: (msg.redTimeLeftMs ?? pvpRoom.redTimeLeft * 1000) / 1000,
+        blackTimeLeft: (msg.blackTimeLeftMs ?? pvpRoom.blackTimeLeft * 1000) / 1000,
+        moveTimeLeft: (msg.moveTimeLeftMs ?? pvpRoom.moveTimeLeft * 1000) / 1000,
+        version: msg.version,
+      });
+      return;
+    }
+
+    if (msg.type === 'game.draw_updated') {
+      if (msg.gameId !== pvpRoom.gameId) return;
+      applyPvpRoomState({
+        ...pvpRoom,
+        drawOffer: msg.drawOffer ?? null,
+        version: msg.version,
+      });
+      return;
+    }
+
+    if (msg.type === 'game.rematch_updated') {
+      const nextRoom = {
+        ...pvpRoom,
+        rematchOffer: msg.rematchOffer ?? null,
+        rematchResult: msg.rematchResult ?? null,
+        version: msg.version,
+      };
+      if (msg.newGame) {
+        nextRoom.gameId = msg.newGame.gameId;
+        nextRoom.hostSide = msg.newGame.hostSide;
+        nextRoom.guestSide = msg.newGame.guestSide;
+        const hostName = msg.newGame.hostName ?? pvpRoom.hostName ?? null;
+        const guestName = msg.newGame.guestName ?? pvpRoom.guestName ?? null;
+        nextRoom.hostName = hostName;
+        nextRoom.guestName = guestName;
+        nextRoom.redName = nextRoom.hostSide === 'r' ? hostName : guestName;
+        nextRoom.blackName = nextRoom.hostSide === 'b' ? hostName : guestName;
+        nextRoom.turn = msg.newGame.turn;
+        nextRoom.board = msg.newGame.board;
+        nextRoom.moves = [];
+        nextRoom.status = 'playing';
+        nextRoom.winner = null;
+        nextRoom.endReason = null;
+        nextRoom.repetitionReason = null;
+        nextRoom.drawOffer = null;
+        nextRoom.redTimeLeft = (msg.newGame.redTimeLeftMs ?? 0) / 1000;
+        nextRoom.blackTimeLeft = (msg.newGame.blackTimeLeftMs ?? 0) / 1000;
+        nextRoom.moveTimeLeft = (msg.newGame.moveTimeLeftMs ?? 0) / 1000;
+      }
+      applyPvpRoomState(nextRoom);
+      return;
+    }
+
+    if (msg.type === 'chat.message' && msg.message) {
+      const nextChat = [...(pvpRoom.chat || [])];
+      if (!nextChat.some((c) => c.id === msg.message.id)) {
+        nextChat.push(msg.message);
+      }
+      pvpRoom.chat = nextChat;
+      pvpRoom.version = msg.version ?? pvpRoom.version;
+      syncPvpChatUI(nextChat, false);
+      return;
+    }
+
+    if (msg.type === 'player.presence') {
+      const nextPresence = {
+        ...(pvpRoom.presence || {}),
+        [msg.seat === 'host' ? 'hostOnline' : 'guestOnline']: Boolean(msg.online),
+      };
+      pvpRoom.presence = nextPresence;
+      const opponentJoinedWhileWaiting =
+        pvpRoom.status === 'waiting' &&
+        (msg.playersJoined >= 2 || (msg.seat && msg.seat !== pvpSeat && msg.online));
+      if (typeof msg.playersJoined === 'number') {
+        pvpRoom.playersJoined = msg.playersJoined;
+      }
+      if (!opponentJoinedWhileWaiting) {
+        pvpRoom.version = msg.version ?? pvpRoom.version;
+      }
+      updatePvpShareUI(pvpRoom);
+      renderStatus();
+      if (opponentJoinedWhileWaiting) {
+        fetchPvpRoomSnapshot(pvpRoomId, pvpToken);
+      }
+    }
+  }
+
+  function schedulePvpReconnect() {
+    if (gameMode !== 'pvp' || !pvpRoomId || !pvpToken || pvpReconnectTimer) return;
+    const delay = Math.min(10000, 1000 * Math.pow(2, pvpReconnectAttempts));
+    pvpReconnectAttempts += 1;
+    pvpReconnectTimer = setTimeout(() => {
+      pvpReconnectTimer = null;
+      if (gameMode !== 'pvp' || !pvpRoomId || !pvpToken) return;
+      openPvpSocket(() => {
+        sendWsRequest({
+          type: 'room.join',
+          roomId: pvpRoomId,
+          playerToken: pvpToken,
+          playerName: getPvpPlayerName() || undefined,
+        }, PVP_CONNECT_TIMEOUT_MS)
+          .then(() => {
+            if (pvpRoom?.status === 'waiting') {
+              fetchPvpRoomSnapshot(pvpRoomId, pvpToken);
+            }
+          })
+          .catch(() => {
+            fetchPvpRoomSnapshot(pvpRoomId, pvpToken);
+          });
+      }, PVP_CONNECT_TIMEOUT_MS).catch(() => {
+        fetchPvpRoomSnapshot(pvpRoomId, pvpToken);
+        schedulePvpReconnect();
+      });
+    }, delay);
+  }
+
+  function openPvpSocket(onOpenCallback, timeoutMs = PVP_CONNECT_TIMEOUT_MS) {
+    stopPvpTimersAndStream();
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const sock = new WebSocket(pvpWsUrl());
+      pvpSocket = sock;
+
+      const connectTimer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try {
+          sock.close();
+        } catch {}
+        reject(new Error('Hết thời gian kết nối tới server (server có thể đang khởi động lại, vui lòng thử lại sau vài giây).'));
+      }, timeoutMs);
+
+      const clearConnectTimer = () => clearTimeout(connectTimer);
+
+      sock.onopen = () => {
+        clearConnectTimer();
+        if (pvpSocket !== sock) {
+          sock.close();
+          return;
+        }
+        pvpReconnectAttempts = 0;
+        if (pvpPingTimer) clearInterval(pvpPingTimer);
+        pvpPingTimer = setInterval(() => {
+          sendWsRaw({ type: 'ping', clientNowMs: Date.now() });
+        }, 20000);
+        startPvpClockTicker();
+        if (gameMode === 'pvp' && pvpRoom?.status === 'waiting') {
+          startPvpWaitingFallback();
+        }
+        if (!settled) {
+          settled = true;
+          resolve(sock);
+        }
+        if (onOpenCallback) onOpenCallback(sock);
+      };
+
+      sock.onmessage = (ev) => {
+        if (pvpSocket !== sock) return;
+        handleWsMessage(ev.data);
+      };
+
+      sock.onerror = () => {
+        clearConnectTimer();
+        if (!settled) {
+          settled = true;
+          reject(new Error('Lỗi kết nối WebSocket tới server (server có thể đang khởi động, vui lòng thử lại).'));
+        }
+      };
+
+      sock.onclose = () => {
+        clearConnectTimer();
+        if (pvpSocket !== sock) return;
+        pvpSocket = null;
+        if (pvpPingTimer) {
+          clearInterval(pvpPingTimer);
+          pvpPingTimer = null;
+        }
+        for (const pending of pvpPendingRequests.values()) {
+          clearTimeout(pending.timer);
+          pending.reject(new Error('Kết nối WebSocket đã bị đóng.'));
+        }
+        pvpPendingRequests.clear();
+        if (!settled) {
+          settled = true;
+          reject(new Error('Không thể kết nối WebSocket tới server (server có thể đang khởi động, vui lòng thử lại).'));
+          return;
+        }
+        if (gameMode === 'pvp' && pvpRoomId && pvpToken) {
+          schedulePvpReconnect();
+        }
+      };
+    });
+  }
+
+  async function fetchPvpRoomSnapshot(roomId = pvpRoomId, token = pvpToken, signal) {
+    if (!roomId) return false;
     try {
       const res = await fetch(pvpUrl(`/api/rooms/${roomId}`), { cache: 'no-store', signal });
+      if (!res.ok) return false;
       const data = await res.json();
-      if (data.ok && pvpRoomId === roomId && pvpToken === token) {
-        applyPvpRoomState(data.room);
+      if (data.ok && pvpRoomId === roomId && (!token || pvpToken === token) && data.room) {
+        const isFullSnapshot = Array.isArray(data.room.board);
+        const mergedRoom = pvpRoom && pvpRoom.roomId === roomId
+          ? {
+              ...pvpRoom,
+              ...data.room,
+              version: isFullSnapshot || (pvpRoom.status === 'waiting' && data.room.status !== 'waiting')
+                ? data.room.version
+                : pvpRoom.version,
+            }
+          : data.room;
+        if (!Array.isArray(mergedRoom.board)) return false;
+        applyPvpRoomState(mergedRoom, false, true);
         return true;
       }
     } catch {}
     return false;
   }
 
-  function connectPvpStream(roomId) {
-    if (pvpEventSource) pvpEventSource.close();
-    const token = pvpToken;
-    const stream = new EventSource(pvpUrl(`/api/rooms/${roomId}/events`));
-    pvpEventSource = stream;
-    stream.onopen = () => {
-      if (pvpEventSource === stream) syncPvpRoom(roomId, token);
-    };
-    stream.onmessage = (ev) => {
-      if (pvpEventSource !== stream) return;
-      try {
-        applyPvpRoomState(JSON.parse(ev.data));
-      } catch {}
-    };
-    startPvpClockTicker();
+  async function syncPvpRoom(roomId, token, signal) {
+    return fetchPvpRoomSnapshot(roomId, token, signal);
   }
 
   async function createPvpRoom() {
@@ -2593,37 +3025,32 @@
     roomRequestPending = true;
     showPvpError('');
     try {
-      const res = await fetch(pvpUrl('/api/rooms'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          hostSide: pvpHostSideSelect ? pvpHostSideSelect.value : 'random',
-          gameTimeSec: pvpGameTimeSelect ? pvpGameTimeSelect.value : '600',
-          moveTimeoutSec: pvpMoveTimeoutSelect ? pvpMoveTimeoutSelect.value : '60',
-        }),
-      });
-      const data = await res.json();
-      if (!data.ok) {
-        showPvpError(data.error || 'Không tạo được phòng.');
-        return;
-      }
-      pvpRoomId = data.roomId;
-      pvpToken = data.playerToken;
-      pvpSeat = data.role;
+      await openPvpSocket(null, PVP_CONNECT_TIMEOUT_MS);
+      pvpInitialSnapshotPending = true;
+      const hostSide = pvpHostSideSelect ? pvpHostSideSelect.value : 'random';
+      const gameTimeRaw = pvpGameTimeSelect ? pvpGameTimeSelect.value : '600';
+      const moveTimeoutRaw = pvpMoveTimeoutSelect ? pvpMoveTimeoutSelect.value : '60';
+      const playerName = getPvpPlayerName();
+
+      const ack = await sendWsRequest({
+        type: 'room.create',
+        hostSide,
+        gameTimeSec: gameTimeRaw === 'random' ? 'random' : Number(gameTimeRaw),
+        moveTimeoutSec: moveTimeoutRaw === 'random' ? 'random' : Number(moveTimeoutRaw),
+        ...(playerName ? { playerName } : {}),
+      }, PVP_CONNECT_TIMEOUT_MS);
+
+      pvpRoomId = ack.roomId;
+      pvpToken = ack.playerToken;
+      pvpSeat = ack.role;
       localStorage.setItem(`xiangqi_pvp_token_${pvpRoomId}`, pvpToken);
-      history = [];
-      pvpRenderedChatIds = new Set();
-      clearMobileChatPreview();
-      chatMessagesEl.innerHTML = '';
       appendChatMsg('bot', `Đã tạo phòng **${pvpRoomId}**. Chia sẻ link hoặc mã QR cho bạn bè nhé!`);
       pvpSetupView.classList.add('hidden');
       pvpShareView.classList.remove('hidden');
-      showMatch();
-      applyPvpRoomState(data.room, true);
-      connectPvpStream(pvpRoomId);
-      rememberGameMode();
-    } catch {
-      showPvpError('Lỗi kết nối tới server.');
+    } catch (err) {
+      pvpInitialSnapshotPending = false;
+      stopPvpTimersAndStream();
+      showPvpError(err?.message || 'Lỗi kết nối tới server (server có thể đang khởi động, vui lòng thử lại).');
     } finally {
       roomRequestPending = false;
     }
@@ -2639,65 +3066,51 @@
     roomRequestPending = true;
     showPvpError('');
     const token = savedToken || localStorage.getItem(`xiangqi_pvp_token_${rid}`) || null;
+    const playerName = getPvpPlayerName();
     try {
-      const res = await fetch(pvpUrl(`/api/rooms/${encodeURIComponent(rid)}/join`), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ playerToken: token }),
-      });
-      const data = await res.json();
-      if (!data.ok) {
-        showPvpError(data.error || 'Không thể vào phòng.');
-        return;
-      }
-      pvpRoomId = data.roomId;
-      pvpToken = data.playerToken;
-      pvpSeat = data.role;
+      await openPvpSocket(null, PVP_CONNECT_TIMEOUT_MS);
+      pvpInitialSnapshotPending = true;
+      const ack = await sendWsRequest({
+        type: 'room.join',
+        roomId: rid,
+        ...(token ? { playerToken: token } : {}),
+        ...(playerName ? { playerName } : {}),
+      }, PVP_CONNECT_TIMEOUT_MS);
+
+      pvpRoomId = ack.roomId;
+      pvpToken = ack.playerToken;
+      pvpSeat = ack.role;
       localStorage.setItem(`xiangqi_pvp_token_${pvpRoomId}`, pvpToken);
-      history = [];
-      pvpRenderedChatIds = new Set();
-      clearMobileChatPreview();
-      chatMessagesEl.innerHTML = '';
-      showMatch();
-      applyPvpRoomState(data.room, true);
-      connectPvpStream(pvpRoomId);
-      rememberGameMode();
-      if (data.room.status === 'waiting') {
+      if (pvpRoom?.status === 'waiting') {
         openPvpModal();
       } else {
         closePvpModal();
       }
-    } catch {
-      showPvpError('Lỗi kết nối tới server.');
+    } catch (err) {
+      pvpInitialSnapshotPending = false;
+      stopPvpTimersAndStream();
+      showPvpError(err?.message || 'Không thể vào phòng (server có thể đang khởi động, vui lòng thử lại).');
     } finally {
       roomRequestPending = false;
     }
   }
 
   async function sendPvpMove(move, notation) {
-    if (!pvpRoomId || !pvpToken) return;
+    if (!pvpRoomId || !pvpToken || !pvpRoom) return;
     const request = { roomId: pvpRoomId, gameId: pvpRoom.gameId };
     pendingPvpMove = request;
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 12000);
     try {
-      const res = await fetch(pvpUrl(`/api/rooms/${request.roomId}/move`), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ playerToken: pvpToken, gameId: request.gameId, move, notation }),
-        signal: controller.signal,
+      await sendWsRequest({
+        type: 'game.move',
+        roomId: request.roomId,
+        gameId: request.gameId,
+        move,
       });
-      const data = await res.json();
-      if (pendingPvpMove !== request) return;
-      if (data.ok && data.room) {
-        applyPvpRoomState(data.room);
-        return;
-      }
+      if (pendingPvpMove === request) pendingPvpMove = null;
+      return;
     } catch {
       if (pendingPvpMove !== request) return;
-    } finally {
-      clearTimeout(timeout);
-      if (pendingPvpMove === request) pendingPvpMove = null;
+      pendingPvpMove = null;
     }
     if (pvpRoomId === request.roomId && pvpRoom) {
       applyPvpRoomState(pvpRoom, false, true);
@@ -2708,37 +3121,40 @@
     const clean = (text || '').trim();
     if (!clean || !pvpRoomId || !pvpToken) return;
     try {
-      const res = await fetch(pvpUrl(`/api/rooms/${pvpRoomId}/chat`), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ playerToken: pvpToken, text: clean }),
-      });
-      const data = await res.json();
-      if (data.ok && data.room) {
-        applyPvpRoomState(data.room);
+      if (!pvpSocket || pvpSocket.readyState !== WebSocket.OPEN) {
+        await openPvpSocket(null, PVP_CONNECT_TIMEOUT_MS);
+        await sendWsRequest({
+          type: 'room.join',
+          roomId: pvpRoomId,
+          playerToken: pvpToken,
+          playerName: getPvpPlayerName() || undefined,
+        }, PVP_CONNECT_TIMEOUT_MS);
       }
-    } catch {}
+      await sendWsRequest({
+        type: 'chat.send',
+        roomId: pvpRoomId,
+        playerToken: pvpToken,
+        text: clean,
+      });
+    } catch (err) {
+      appendChatMsg('bot', `⚠️ Không gửi được tin nhắn: ${err?.message || 'Mất kết nối tới server.'}`);
+    }
   }
 
   let pvpResigning = false;
   async function requestPvpResign() {
-    if (!pvpRoomId || !pvpToken || pvpResigning) return false;
+    if (!pvpRoomId || !pvpToken || !pvpRoom || pvpResigning) return false;
     pvpResigning = true;
     try {
-      const res = await fetch(pvpUrl(`/api/rooms/${pvpRoomId}/resign`), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ playerToken: pvpToken, gameId: pvpRoom.gameId }),
+      await sendWsRequest({
+        type: 'game.resign',
+        roomId: pvpRoomId,
+        gameId: pvpRoom.gameId,
       });
-      const data = await res.json();
-      if (data.ok && data.room) {
-        applyPvpRoomState(data.room);
-        return true;
-      }
+      return true;
+    } catch (err) {
       if (pvpRoom?.status === 'finished') return true;
-      window.alert(data.error || 'Chưa thể đầu hàng. Vui lòng thử lại.');
-    } catch {
-      window.alert('Lỗi kết nối tới phòng PvP. Vui lòng thử lại.');
+      window.alert(err?.message || 'Chưa thể đầu hàng. Vui lòng thử lại.');
     } finally {
       pvpResigning = false;
     }
@@ -2783,47 +3199,23 @@
     if (!pvpRoomId || !pvpToken || pvpRematchRequest ||
         pvpRoom?.status !== 'finished' || pvpRoom.playersJoined !== 2) return;
     const roomId = pvpRoomId;
-    const token = pvpToken;
-    const previousResultId = pvpRoom.rematchResult?.id;
     const request = action === 'offer'
-      ? { action, swapSides, gameId: pvpRoom.gameId, requestId: crypto.randomUUID?.() ||
-          Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-') }
-      : { action, offerId: pvpRoom.rematchOffer?.id };
+      ? { action, swapSides, gameId: pvpRoom.gameId, requestId: makeWsRequestId() }
+      : { action, offerId: pvpRoom.rematchOffer?.id, requestId: makeWsRequestId() };
     if (action !== 'offer' && !request.offerId) return;
     pvpRematchRequest = request;
     pvpRematchError = '';
     renderPvpRematch();
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 12000);
     try {
-      const res = await fetch(pvpUrl(`/api/rooms/${roomId}/rematch`), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ playerToken: token, ...request }),
-        signal: controller.signal,
+      await sendWsRequest({
+        type: 'game.rematch',
+        roomId,
+        ...request,
       });
-      const data = await res.json();
+    } catch (err) {
       if (pvpRematchRequest !== request) return;
-      if (data.room) applyPvpRoomState(data.room);
-      if (!data.ok) {
-        pvpRematchError = data.error || 'Không thể xử lý lời mời đánh lại.';
-        await syncPvpRoom(roomId, token, AbortSignal.timeout(5000));
-      }
-    } catch {
-      if (pvpRematchRequest !== request) return;
-      pvpRematchError = 'Mất kết nối khi gửi yêu cầu. Đang đồng bộ lại với máy chủ…';
-      renderPvpRematch();
-      const synced = await syncPvpRoom(roomId, token, AbortSignal.timeout(5000));
-      if (pvpRematchRequest === request) {
-        const visibleOffer = pvpRoom.rematchOffer || pvpRoom.rematchResult;
-        const acknowledged = action === 'offer'
-          ? visibleOffer?.gameId === request.gameId && visibleOffer.fromSeat === pvpSeat &&
-            visibleOffer.swapSides === swapSides && visibleOffer.id !== previousResultId
-          : pvpRoom.rematchResult?.id === request.offerId;
-        pvpRematchError = synced && acknowledged ? '' : 'Chưa xác nhận được yêu cầu đánh lại.';
-      }
+      pvpRematchError = err?.message || 'Không thể xử lý lời mời đánh lại.';
     } finally {
-      clearTimeout(timeout);
       if (pvpRematchRequest === request) {
         pvpRematchRequest = null;
         renderPvpRematch();
